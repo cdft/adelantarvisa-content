@@ -1,0 +1,142 @@
+name: Publish to WordPress
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'articles/**/article.md'
+
+# Prevent concurrent publishes from stepping on each other
+concurrency:
+  group: wp-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Install pandoc + jq
+        run: sudo apt-get update && sudo apt-get install -y pandoc jq
+
+      - name: Find changed article files
+        id: changed
+        run: |
+          # Compare against the previous commit. On a fresh repo, fall back to listing all.
+          if git rev-parse HEAD~1 >/dev/null 2>&1; then
+            FILES=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'articles/**/article.md' | tr '\n' ' ')
+          else
+            FILES=$(find articles -name article.md -type f | tr '\n' ' ')
+          fi
+          echo "files=$FILES" >> "$GITHUB_OUTPUT"
+          echo "Will process: $FILES"
+
+      - name: Publish each article
+        if: steps.changed.outputs.files != ''
+        env:
+          WP_API: ${{ vars.WP_API }}
+          WP_USER: ${{ secrets.WP_USERNAME }}
+          WP_PASS: ${{ secrets.WP_APP_PASSWORD }}
+        run: |
+          set -e
+          for FILE in ${{ steps.changed.outputs.files }}; do
+            echo "─── Publishing $FILE ───"
+
+            # Split frontmatter (between --- markers) from body
+            FRONTMATTER=$(awk '/^---$/{c++; if(c==2)exit; next} c==1' "$FILE")
+            BODY=$(awk '/^---$/{c++; if(c==2){f=1; next}} f' "$FILE")
+
+            # Extract fields (handles "value" and unquoted)
+            get() { echo "$FRONTMATTER" | grep "^$1:" | head -1 | sed "s/^$1: *//;s/^['\"]//;s/['\"]$//"; }
+            TITLE=$(get title)
+            SLUG=$(get slug)
+            EXCERPT=$(get description)
+            STATUS=$(get status); STATUS=${STATUS:-publish}
+
+            # Convert markdown body to HTML
+            HTML=$(echo "$BODY" | pandoc -f markdown -t html --wrap=none --shift-heading-level-by=1)
+
+            # Build payload safely (jq handles all escaping)
+            PAYLOAD=$(jq -n \
+              --arg title    "$TITLE" \
+              --arg slug     "$SLUG" \
+              --arg content  "$HTML" \
+              --arg excerpt  "$EXCERPT" \
+              --arg status   "$STATUS" \
+              '{title:$title, slug:$slug, content:$content, excerpt:$excerpt, status:$status}')
+
+            # Check if a post with this slug already exists → update instead of create
+            AUTH=$(printf '%s:%s' "$WP_USER" "$WP_PASS" | base64 -w0)
+            EXISTING=$(curl -sS \
+              -H "Authorization: Basic $AUTH" \
+              "$WP_API/posts?slug=$SLUG&status=any" | jq -r '.[0].id // empty')
+
+            if [[ -n "$EXISTING" && "$EXISTING" != "null" ]]; then
+              echo "  Slug $SLUG exists as post $EXISTING — updating."
+              METHOD="POST"
+              ENDPOINT="$WP_API/posts/$EXISTING"
+            else
+              METHOD="POST"
+              ENDPOINT="$WP_API/posts"
+            fi
+
+            RESPONSE=$(curl -sS -w "\nHTTP_CODE:%{http_code}" \
+              -X "$METHOD" "$ENDPOINT" \
+              -H "Authorization: Basic $AUTH" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD")
+
+            CODE=$(echo "$RESPONSE" | tail -n1 | sed 's/HTTP_CODE://')
+            BODY_RESP=$(echo "$RESPONSE" | sed '$d')
+
+            if [[ "$CODE" != "201" && "$CODE" != "200" ]]; then
+              echo "❌ WP returned HTTP $CODE"
+              echo "$BODY_RESP" | head -50
+              exit 1
+            fi
+
+            POST_ID=$(echo "$BODY_RESP" | jq -r '.id')
+            POST_URL=$(echo "$BODY_RESP" | jq -r '.link')
+            echo "✅ Published → ID $POST_ID  URL $POST_URL"
+
+            # Record IDs in a per-article .published file (committed back to repo)
+            DIR=$(dirname "$FILE")
+            cat > "$DIR/.published.json" <<EOF
+          {
+            "wpPostId": $POST_ID,
+            "wpUrl": "$POST_URL",
+            "publishedAt": "$(date -u +%FT%TZ)",
+            "status": "$STATUS"
+          }
+          EOF
+          done
+
+      - name: Commit publish records
+        if: steps.changed.outputs.files != ''
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git config user.name  "WP Publisher Bot"
+            git config user.email "bot@adelantar.local"
+            git add articles/*/.published.json
+            git commit -m "Record WP publish results [skip ci]" || true
+            git push
+          fi
+
+      - name: Open issue on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `WordPress publish failed (run ${context.runId})`,
+              body: `The publish-to-wp workflow failed on ${context.sha}. See: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}\n\nCommon causes:\n- WP_USERNAME / WP_APP_PASSWORD secrets are missing or wrong\n- WP_API variable doesn't point at a working wp-json endpoint\n- WordPress is offline or REST API is disabled\n- Slug collision producing a 4xx`
+            });

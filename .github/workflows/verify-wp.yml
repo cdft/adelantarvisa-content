@@ -1,0 +1,66 @@
+name: Verify WordPress connection
+
+# Manually triggered — run this once after you set the secrets and variable
+# to confirm WP REST API is reachable and your App Password works.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test WP REST API
+        env:
+          WP_API: ${{ vars.WP_API }}
+          WP_USER: ${{ secrets.WP_USERNAME }}
+          WP_PASS: ${{ secrets.WP_APP_PASSWORD }}
+        run: |
+          set -e
+
+          if [[ -z "$WP_USER" || -z "$WP_PASS" || -z "$WP_API" ]]; then
+            echo "❌ Missing config."
+            echo "   secrets.WP_USERNAME: $( [[ -n "$WP_USER" ]] && echo set || echo MISSING )"
+            echo "   secrets.WP_APP_PASSWORD: $( [[ -n "$WP_PASS" ]] && echo set || echo MISSING )"
+            echo "   vars.WP_API: $( [[ -n "$WP_API" ]] && echo "$WP_API" || echo MISSING )"
+            exit 1
+          fi
+
+          echo "→ Probing unauth: GET $WP_API"
+          if ! curl -sS -f -m 15 "$WP_API" -o /tmp/probe.json; then
+            echo "❌ Couldn't GET the REST root. Is WordPress running and is wp-json enabled?"
+            echo "   Tip: try $WP_API in your browser — you should see JSON."
+            exit 1
+          fi
+          NS=$(jq -r '.namespace // "unknown"' /tmp/probe.json 2>/dev/null || echo "")
+          echo "✅ REST root reachable. namespace=$NS"
+
+          echo "→ Probing auth: POST $WP_API/posts (creates draft test post, then deletes)"
+          AUTH=$(printf '%s:%s' "$WP_USER" "$WP_PASS" | base64 -w0)
+          BODY=$(jq -n '{title:"AdelantarBot — verify probe", status:"draft", content:"<p>If you see this, delete it. This was created by the verify-wp workflow to confirm credentials.</p>"}')
+          RESP=$(curl -sS -w "\nHTTP_CODE:%{http_code}" \
+            -X POST "$WP_API/posts" \
+            -H "Authorization: Basic $AUTH" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+          CODE=$(echo "$RESP" | tail -n1 | sed 's/HTTP_CODE://')
+          PAYLOAD=$(echo "$RESP" | sed '$d')
+          if [[ "$CODE" != "201" ]]; then
+            echo "❌ POST returned HTTP $CODE"
+            echo "$PAYLOAD" | head -50
+            echo
+            echo "Common fixes:"
+            echo " - WP_APP_PASSWORD must be a WordPress *Application Password*, not your login password."
+            echo "   Create it at: $WP_API root → /wp-admin/profile.php → Application Passwords"
+            echo " - WP_USERNAME must be the username (or email) of the user that owns the App Password."
+            echo " - Some security plugins block REST endpoints — temporarily disable Wordfence/iThemes to test."
+            exit 1
+          fi
+          POST_ID=$(echo "$PAYLOAD" | jq -r '.id')
+          POST_URL=$(echo "$PAYLOAD" | jq -r '.link')
+          echo "✅ POST succeeded. Created draft #$POST_ID at $POST_URL"
+
+          echo "→ Cleaning up test post"
+          curl -sS -X DELETE "$WP_API/posts/$POST_ID?force=true" \
+            -H "Authorization: Basic $AUTH" > /dev/null
+          echo "✅ Cleanup done. WordPress publishing is fully working."

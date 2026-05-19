@@ -1,0 +1,14 @@
+# Anything we don't want pushed accidentally
+.DS_Store
+.env
+.env.local
+*.log
+node_modules/
+.idea/
+.vscode/
+
+# Cowork local working files — never commit
+**/draft.md
+**/research.md
+**/meta.json
+**/activity.log
